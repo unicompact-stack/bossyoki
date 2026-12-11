@@ -19,10 +19,29 @@ import pytz
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 import vk_api
-from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from vk_api.utils import get_random_id
 
 load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
+
+
+_thread_local = threading.local()
+
+
+def get_session():
+    """Отдельная requests.Session на каждый поток.
+
+    requests.Session не потокобезопасен: общая сессия из 5 потоков
+    портит пул соединений. Плюс гарантируем таймаут по умолчанию,
+    иначе запрос к VK может висеть вечно (случалось 25.10 и 29.10.2026).
+    """
+    s = getattr(_thread_local, 'session', None)
+    if s is None:
+        s = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
+        s.mount('https://', adapter)
+        s.mount('http://', adapter)
+        _thread_local.session = s
+    return s
 
 TOKEN = os.getenv('VK_TOKEN_MESSAGES')
 GROUP_ID = int(os.getenv('VK_GROUP_ID', '73303964'))
@@ -68,14 +87,46 @@ logging.basicConfig(
 )
 log = logging.getLogger('smart_bot')
 
-VERSION = '2.3.0'
-BUILD_TIME = '04.08.2026 22:15'
+VERSION = '2.3.1'
+BUILD_TIME = '08.11.2026 21:00'
+
+
+# === Watchdog: защита от зависших потоков ===
+THREAD_BEATS = {}
+_beats_lock = threading.Lock()
+
+
+def heartbeat(name):
+    """Отмечает активность фонового потока."""
+    with _beats_lock:
+        THREAD_BEATS[name] = time.time()
+
+
+def watchdog(timeout_seconds=900):
+    """Перезапускает процесс, если какой-то поток завис дольше timeout_seconds.
+
+    Render перезапустит контейнер автоматически, и бот снова оживёт.
+    Без этого бот «онлайн» (health 200), но сообщения не обрабатывает.
+    """
+    while True:
+        time.sleep(60)
+        now = time.time()
+        with _beats_lock:
+            beats = dict(THREAD_BEATS)
+        for name, ts in beats.items():
+            stuck = now - ts
+            if stuck > timeout_seconds:
+                log.error(f'💀 Поток "{name}" завис {int(stuck)} сек — принудительный рестарт')
+                logging.shutdown()
+                os._exit(1)
 
 
 # === БД ===
 
 def get_db():
-    conn = psycopg2.connect(SUPABASE_KEY)
+    # connect_timeout обязателен: без него при недоступном пулере
+    # psycopg2.connect() ждёт бесконечно и вешает поток.
+    conn = psycopg2.connect(SUPABASE_KEY, connect_timeout=10)
     conn.autocommit = False
     return conn
 
@@ -116,6 +167,17 @@ def init_db():
         result TEXT DEFAULT '',
         created_at TIMESTAMP DEFAULT NOW(),
         completed_at TIMESTAMP
+    )''')
+    # Очередь внешних задач (исполнитель — Лира на ПК): отдельно от mimo_tasks/GitHub
+    cur.execute('''CREATE TABLE IF NOT EXISTS ext_tasks (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT DEFAULT 'pending',
+        result TEXT DEFAULT '',
+        reported BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT NOW(),
+        done_at TIMESTAMP
     )''')
     # Таблица заказов КФХ Кенеш (создаётся на сайте) — гарантируем колонку для отслеживания уведомлений
     cur.execute('ALTER TABLE kenesh_orders ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE')
@@ -326,6 +388,88 @@ def handle_mimo(text, user_id):
         return f'📊 В очереди: {pending} задач(а)'
 
     return None
+
+
+# === Ext Tasks (задачи для Лиры — через Supabase) ===
+
+def add_ext_task(user_id, text):
+    """Кладёт задачу в очередь Лиры (ext_tasks)."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        'INSERT INTO ext_tasks (user_id, text) VALUES (%s, %s) RETURNING id',
+        (user_id, text),
+    )
+    task_id = cur.fetchone()[0]
+    conn.commit()
+    conn.close()
+    return task_id
+
+def get_ext_queue(user_id):
+    """Последние задачи пользователя в очереди Лиры."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        'SELECT id, text, status, result FROM ext_tasks WHERE user_id = %s ORDER BY id DESC LIMIT 10',
+        (user_id,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def handle_ext(text, user_id):
+    """Команды очереди Лиры: «задача: …» / «task: …» / «очередь»."""
+    t = text.lower().strip()
+    if t.startswith('задача:') or t.startswith('задача ') or t.startswith('task:') or t.startswith('task '):
+        # Отрезаем префикс «задача:» / «task:» (двоеточие и пробелы необязательны)
+        task_text = text.split(':', 1)[1].strip() if ':' in text else text.split(' ', 1)[1].strip()
+        if not task_text:
+            return 'Укажи текст задачи.\nПример: задача: напиши пост про кофейню'
+        task_id = add_ext_task(user_id, task_text)
+        return f'✅ Принял задачу #{task_id}\n«{task_text}»\n\nСтатус: в очереди'
+    if t in ['очередь', 'очередь задач', 'ext задачи']:
+        rows = get_ext_queue(user_id)
+        if not rows:
+            return 'Очередь пуста.'
+        icons = {'pending': '⏳', 'done': '✅', 'error': '❌'}
+        lines = ['🤖 Очередь задач (Лира):\n']
+        for rid, rtext, rstatus, _rresult in rows:
+            lines.append(f'#{rid} {icons.get(rstatus, "❓")} {rtext[:60]}')
+        return '\n'.join(lines)
+    return None
+
+def poll_ext_tasks():
+    """Фоновый поток: done → отчёт в VK → reported=true только после успешной отправки
+    (паттерн check_daily_report: сбой отправки = повтор через минуту, не потеря)."""
+    while True:
+        try:
+            heartbeat('ext_tasks')
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, user_id, status, result FROM ext_tasks "
+                "WHERE reported = FALSE AND status IN ('done', 'error')"
+            )
+            rows = cur.fetchall()
+            conn.close()
+            for tid, user_id, status, result in rows:
+                body = (result or '').strip() or ('Задача завершена без текста отчёта.')
+                if status == 'error':
+                    body = f'❌ Задача #{tid} завершилась с ошибкой:\n{body}'
+                else:
+                    body = f'✅ Задача #{tid} выполнена:\n{body}'
+                if send_vk_message(user_id, body):
+                    conn = get_db()
+                    cur = conn.cursor()
+                    cur.execute('UPDATE ext_tasks SET reported = TRUE WHERE id = %s', (tid,))
+                    conn.commit()
+                    conn.close()
+                    log.info(f'📤 Отчёт по задаче #{tid} отправлен в VK')
+                else:
+                    log.warning(f'⚠️ Отчёт по задаче #{tid} не доставлен — повтор через минуту')
+        except Exception as e:
+            log.error(f'Ext tasks poll error: {e}')
+        time.sleep(60)
 
 
 # === Задачи ===
@@ -1029,17 +1173,31 @@ def handle_help():
 vk_session_ref = None
 
 def send_vk_message(user_id, text):
-    """Отправляет сообщение через VK API"""
+    """Отправляет сообщение через VK API (с таймаутом, разбивает длинные тексты)."""
+    if not text:
+        return False
+    if not TOKEN:
+        log.error('❌ VK токен не задан (VK_TOKEN_MESSAGES)')
+        return False
     try:
-        if not vk_session_ref:
-            log.error('❌ VK сессия не инициализирована')
-            return False
-        api = vk_session_ref.get_api()
-        api.messages.send(
-            user_id=user_id,
-            message=text,
-            random_id=get_random_id()
-        )
+        for chunk in [text[i:i + 4000] for i in range(0, len(text), 4000)]:
+            params = {
+                'user_id': user_id,
+                'message': chunk,
+                'random_id': get_random_id(),
+                'access_token': TOKEN,
+                'v': '5.131',
+            }
+            resp = get_session().post(
+                'https://api.vk.com/method/messages.send',
+                data=params,
+                timeout=30,
+            )
+            data = resp.json()
+            if 'error' in data:
+                err = data['error']
+                log.error(f'❌ VK send error {err.get("error_code")}: {err.get("error_msg")}')
+                return False
         log.info(f'📤 VK сообщение отправлено: {text[:50]}...')
         return True
     except Exception as e:
@@ -1050,6 +1208,7 @@ def check_reminders():
     """Проверяет напоминания каждую минуту"""
     while True:
         try:
+            heartbeat('reminders')
             pending = get_pending_reminders()
             if pending:
                 log.info(f'📋 Найдено {len(pending)} напоминаний')
@@ -1066,6 +1225,7 @@ def periodic_sync():
     """Синхронизация с GitHub каждые 5 минут"""
     while True:
         try:
+            heartbeat('sync')
             sync_to_github(force=True)
         except Exception as e:
             log.error(f'Periodic sync error: {e}')
@@ -1102,24 +1262,31 @@ def check_daily_report():
     Широкое окно: если бот проснулся после 9:00 — отправит сразу, не пропустит."""
     while True:
         try:
+            heartbeat('reports')
             now = get_moscow_now()
             today = now.strftime('%Y-%m-%d')
             hour = now.hour
             sent = _load_sent_reports()
 
             # Утренний отчёт: окно 9:00–11:59
+            # ВАЖНО: отметку ставим ТОЛЬКО после успешной отправки,
+            # иначе при сбое VK отчёт теряется навсегда.
             morning_key = f'{today}_morning'
             if 9 <= hour < 12 and morning_key not in sent:
-                _mark_report_sent(morning_key)
-                send_morning_report(VK_USER_ID)
-                log.info(f'☀️ Утренний отчёт отправлен в {now.strftime("%H:%M")}')
+                if send_morning_report(VK_USER_ID):
+                    _mark_report_sent(morning_key)
+                    log.info(f'☀️ Утренний отчёт отправлен в {now.strftime("%H:%M")}')
+                else:
+                    log.warning('☀️ Утренний отчёт не доставлен — попробую снова через минуту')
 
             # Вечерний отчёт: окно 21:00–23:59
             evening_key = f'{today}_evening'
             if hour >= 21 and evening_key not in sent:
-                _mark_report_sent(evening_key)
-                send_evening_report(VK_USER_ID)
-                log.info(f'🌙 Вечерний отчёт отправлен в {now.strftime("%H:%M")}')
+                if send_evening_report(VK_USER_ID):
+                    _mark_report_sent(evening_key)
+                    log.info(f'🌙 Вечерний отчёт отправлен в {now.strftime("%H:%M")}')
+                else:
+                    log.warning('🌙 Вечерний отчёт не доставлен — попробую снова через минуту')
 
         except Exception as e:
             log.error(f'Daily report error: {e}')
@@ -1127,72 +1294,63 @@ def check_daily_report():
 
 
 def send_morning_report(user_id):
-    """Утренний отчёт: что сегодня делаем"""
-    stats = get_stats(user_id)
-    tasks = get_tasks(user_id)
-    today_str = get_moscow_now().strftime('%Y-%m-%d')
-    today_tasks = [t for t in tasks if t.get('deadline') == today_str]
-    overdue = [t for t in tasks if t.get('deadline') and t['deadline'] < today_str]
+    """Утренний отчёт (9:00–12:00): очередь задач Лиры (ext_tasks).
+    Очередь пуста → молчим: False = «не отправлен», check_daily_report повторит
+    в течение окна — так задача, появившаяся в 10:00, тоже попадёт в отчёт."""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, text FROM ext_tasks WHERE status = 'pending' ORDER BY id LIMIT 5")
+    rows = cur.fetchall()
+    cur.execute("SELECT count(*) FROM ext_tasks WHERE status = 'pending'")
+    total = cur.fetchone()[0]
+    conn.close()
 
-    lines = ['☀️ Доброе утро! План на сегодня:']
+    if not rows:
+        log.info('☀️ Утренний отчёт: очередь пуста — молчим')
+        return False
 
-    if today_tasks:
-        lines.append(f'📋 Дел: {len(today_tasks)}')
-        for t in today_tasks:
-            time_str = f" в {t['time']}" if t.get('time') else ''
-            lines.append(f'  • {t["title"]}{time_str}')
-    else:
-        lines.append('📋 Задач нет — добавь что-нибудь!')
+    lines = [f'☀️ Доброе утро! В очереди задач: {total}', '']
+    for rid, rtext in rows:
+        lines.append(f'  • #{rid} {rtext[:70]}')
+    if total > len(rows):
+        lines.append(f'  …и ещё {total - len(rows)}')
+    lines.append('\n🤖 Исполнитель возьмётся, когда ПК будет включён.')
 
-    if overdue:
-        lines.append(f'\n⚠️ Просрочено: {len(overdue)}')
-        for t in overdue[:3]:
-            lines.append(f'  • {t["title"]} ({t["deadline"]})')
-
-    lines.append(f'\n📊 Всего: {stats["done"]}✅ / {stats["active"]}⏳')
-    lines.append('\n💪 Давай, ты сможешь!')
-
-    msg = '\n'.join(lines)
-    send_vk_message(user_id, msg)
-    log.info('☀️ Утренний отчёт отправлен')
+    ok = send_vk_message(user_id, '\n'.join(lines))
+    log.info(f'☀️ Утренний отчёт: {"отправлен" if ok else "НЕ отправлен"}')
+    return ok
 
 
 def send_evening_report(user_id):
-    """Вечерний отчёт: итоги дня"""
-    stats = get_stats(user_id)
-    today_str = get_moscow_now().strftime('%Y-%m-%d')
-    tasks = get_tasks(user_id)
-    today_tasks = [t for t in tasks if t.get('deadline') == today_str]
-    done_today = [t for t in today_tasks if t['status'] == 'done']
-    pending_today = [t for t in today_tasks if t['status'] == 'active']
+    """Вечерний отчёт (21:00–24:00): задачи, выполненные сегодня по московскому
+    времени. Сегодня ничего не выполнилось → молчим (False = повтор в окне)."""
+    # Начало московских суток в UTC (naive) — done_at хранится как UTC
+    day_start = (get_moscow_now().replace(hour=0, minute=0, second=0, microsecond=0)
+                 .astimezone(pytz.UTC).replace(tzinfo=None))
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, text, result FROM ext_tasks "
+        "WHERE status = 'done' AND done_at >= %s ORDER BY done_at",
+        (day_start,),
+    )
+    rows = cur.fetchall()
+    conn.close()
 
-    lines = ['🌙 Итоги дня:']
+    if not rows:
+        log.info('🌙 Вечерний отчёт: сегодня нечего отчитывать — молчим')
+        return False
 
-    if done_today:
-        lines.append(f'✅ Выполнено: {len(done_today)}')
-        for t in done_today:
-            lines.append(f'  • {t["title"]}')
-    else:
-        lines.append('✅ Сегодня ничего не выполнено')
+    lines = [f'🌙 Итоги дня — выполнено задач: {len(rows)}', '']
+    for rid, rtext, rresult in rows:
+        lines.append(f'  ✅ #{rid} {rtext[:70]}')
+        first = (rresult or '').strip().split('\n')[0][:100]
+        if first:
+            lines.append(f'     {first}')
 
-    if pending_today:
-        lines.append(f'\n⏳ Осталось: {len(pending_today)}')
-        for t in pending_today[:3]:
-            time_str = f" в {t['time']}" if t.get('time') else ''
-            lines.append(f'  • {t["title"]}{time_str}')
-
-    lines.append(f'\n📊 Всего: {stats["done"]}✅ / {stats["active"]}⏳')
-
-    if len(done_today) >= 3:
-        lines.append('\n🔥 Ты молодец, отличный день!')
-    elif len(done_today) > 0:
-        lines.append('\n👍 Неплохо, завтра ещё больше!')
-    else:
-        lines.append('\n💪 Завтра обязательно получится!')
-
-    msg = '\n'.join(lines)
-    send_vk_message(user_id, msg)
-    log.info('🌙 Вечерний отчёт отправлен')
+    ok = send_vk_message(user_id, '\n'.join(lines))
+    log.info(f'🌙 Вечерний отчёт: {"отправлен" if ok else "НЕ отправлен"}')
+    return ok
 
 
 # === Уведомления о заказах КФХ Кенеш ===
@@ -1203,6 +1361,7 @@ def check_dairy_orders():
     while True:
         conn = None
         try:
+            heartbeat('dairy')
             LAST_DAIRY_CHECK = datetime.now().isoformat()
             conn = get_db()
             cur = conn.cursor()
@@ -1265,12 +1424,11 @@ def check_dairy_orders():
 
 # === Обработка сообщений ===
 
-def handle_message(event, api):
-    text = event.obj.message['text'].strip()
-    user_id = event.obj.message['from_id']
-
+def build_reply(text, user_id):
+    """Строит ответ на сообщение. Отправкой занимается longpoll_worker."""
+    text = (text or '').strip()
     if not text:
-        return
+        return None
 
     # Сохраняем сообщение пользователя
     save_message(user_id, 'user', text)
@@ -1288,6 +1446,13 @@ def handle_message(event, api):
         reply = handle_mimo(text, user_id)
     elif t.startswith('мимо ') or t.startswith('mimo '):
         reply = handle_mimo(text, user_id)
+
+    # Очередь Лиры: «задача: …» / «task: …» / «очередь» — строго до ask_ai,
+    # иначе AI поболтает вместо постановки задачи
+    if not reply and (t.startswith('задача:') or t.startswith('задача ')
+                      or t.startswith('task:') or t.startswith('task ')
+                      or t in ['очередь', 'очередь задач', 'ext задачи']):
+        reply = handle_ext(text, user_id)
 
     # «Живой» AI: понимает естественный язык, сам создаёт задачи,
     # отмечает выполненные, удаляет, напоминает
@@ -1312,13 +1477,7 @@ def handle_message(event, api):
 
     # Сохраняем ответ бота
     save_message(user_id, 'assistant', reply)
-
-    api.messages.send(
-        user_id=user_id,
-        message=reply,
-        random_id=get_random_id()
-    )
-    log.info(f'→ {user_id}: {reply[:100]}')
+    return reply
 
 
 # === Запуск ===
@@ -1782,6 +1941,84 @@ def start_health_server():
         print(f'Dashboard server error: {e}', flush=True)
 
 
+def vk_api_call(method, params=None, timeout=30):
+    """Вызывает метод VK API с таймаутом. Возвращает (ok, data_or_error)."""
+    p = dict(params or {})
+    p['access_token'] = TOKEN
+    p['v'] = '5.131'
+    try:
+        resp = get_session().post(f'https://api.vk.com/method/{method}', data=p, timeout=timeout)
+        data = resp.json()
+    except Exception as e:
+        return False, f'transport: {e}'
+    if 'error' in data:
+        err = data['error']
+        return False, f'{err.get("error_code")}: {err.get("error_msg")}'
+    return True, data.get('response')
+
+
+def longpoll_worker():
+    """Собственный LongPoll-цикл: каждые wait-секунды возвращает управление,
+    поэтому watchdog видит активность и поток не может зависнуть навсегда."""
+    backoff = 3
+    while True:
+        # 1. Получаем адрес сервера LongPoll
+        ok, data = vk_api_call('groups.getLongPollServer', {'group_id': GROUP_ID})
+        if not ok:
+            log.error(f'❌ getLongPollServer: {data} — retry через {backoff} сек')
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+            continue
+
+        server, key, ts = data.get('server'), data.get('key'), data.get('ts')
+        if not (server and key and ts):
+            log.error(f'❌ Некорректный ответ getLongPollServer: {data}')
+            time.sleep(backoff)
+            continue
+
+        log.info('📡 LongPoll подключён, слушаю события')
+        backoff = 3
+
+        # 2. Слушаем события, пока сервер не попросит сменить key/ts
+        while True:
+            heartbeat('longpoll')
+            url = f'{server}?act=a_check&key={key}&ts={ts}&wait=25'
+            try:
+                resp = get_session().get(url, timeout=40)
+                data = resp.json()
+            except Exception as e:
+                log.error(f'🔌 LongPoll сеть: {e} — переподключение')
+                time.sleep(5)
+                break
+
+            if data.get('failed'):
+                code = data['failed']
+                if code == 1:
+                    ts = data.get('ts', ts)
+                    continue
+                log.warning(f'⚠️ LongPoll failed={code} — переполучение key/ts')
+                time.sleep(1)
+                break
+
+            ts = data.get('ts', ts)
+            for upd in data.get('updates') or []:
+                try:
+                    if upd.get('type') != 'message_new':
+                        continue
+                    msg = (upd.get('object') or {}).get('message') or {}
+                    text = (msg.get('text') or '').strip()
+                    user_id = msg.get('from_id')
+                    if not text or not user_id:
+                        continue
+                    log.info(f'← {user_id}: {text[:120]}')
+                    reply = build_reply(text, user_id)
+                    if reply:
+                        send_vk_message(user_id, reply)
+                        log.info(f'→ {user_id}: {reply[:100]}')
+                except Exception as e:
+                    log.error(f'⚠️ Ошибка обработки события: {e}')
+
+
 def main():
     global vk_session_ref
     global _github_loaded
@@ -1808,50 +2045,31 @@ def main():
 
     vk_session = vk_api.VkApi(token=TOKEN)
     vk_session_ref = vk_session
-    longpoll = VkBotLongPoll(vk_session, GROUP_ID, wait=45)
 
-    log.info(f'🚀 Бот запущен! Группа: {GROUP_ID}')
-
-    # Стартовое сообщение — показывает когда бот проснулся
-    try:
-        send_vk_message(VK_USER_ID, '🟢 Бот проснулся! (Render Keep-Alive)')
-        log.info('✅ Стартовое сообщение отправлено')
-    except Exception as e:
-        log.error(f'❌ Стартовое сообщение не отправлено: {e}')
+    log.info(f'🚀 Бот запущен! Группа: {GROUP_ID} (v{VERSION})')
 
     # Health check для Render — ЗАПУСКАЕМ ПЕРВЫМ
     health_thread = threading.Thread(target=start_health_server, daemon=True)
     health_thread.start()
     log.info(f'✅ Health check на порту {PORT}')
 
+    # Стартовое сообщение — показывает когда бот проснулся
+    send_vk_message(VK_USER_ID, f'🟢 Бот проснулся! v{VERSION}')
+
     # Фоновые потоки
     threading.Thread(target=check_reminders, daemon=True).start()
     threading.Thread(target=periodic_sync, daemon=True).start()
     threading.Thread(target=check_daily_report, daemon=True).start()
     threading.Thread(target=check_dairy_orders, daemon=True).start()
+    threading.Thread(target=poll_ext_tasks, daemon=True).start()
+    log.info('🤖 Очередь задач (ext_tasks) — опрос запущен')
     log.info('🧀 Проверка заказов КФХ Кенеш запущена')
 
-    # Защита от сетевых ошибок VK — если LongPoll упал, перезапускаем бота
-    while True:
-        try:
-            for event in longpoll.listen():
-                if event.type == VkBotEventType.MESSAGE_NEW:
-                    text = event.obj.message.get('text', '').strip()
-                    user_id = event.obj.message['from_id']
+    # Watchdog: если какой-то поток завис > 15 минут — рестарт процесса
+    threading.Thread(target=watchdog, daemon=True).start()
 
-                    if not text:
-                        continue
-
-                    log.info(f'← {user_id}: {text}')
-                    handle_message(event, vk_session.get_api())
-        except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
-            log.error(f'🔌 Сетевая ошибка VK: {e} — перезапускаю LongPoll через 5 сек')
-            time.sleep(5)
-            longpoll = VkBotLongPoll(vk_session, GROUP_ID, wait=45)
-        except Exception as e:
-            log.error(f'⚠️ Ошибка LongPoll: {e} — перезапускаю через 5 сек')
-            time.sleep(5)
-            longpoll = VkBotLongPoll(vk_session, GROUP_ID, wait=45)
+    # Основной поток — LongPoll
+    longpoll_worker()
 
 
 if __name__ == '__main__':
