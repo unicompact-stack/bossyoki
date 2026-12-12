@@ -179,9 +179,15 @@ def init_db():
         created_at TIMESTAMP DEFAULT NOW(),
         done_at TIMESTAMP
     )''')
-    # Таблица заказов КФХ Кенеш (создаётся на сайте) — гарантируем колонку для отслеживания уведомлений
-    cur.execute('ALTER TABLE kenesh_orders ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE')
     conn.commit()
+    # Таблица заказов КФХ Кенеш создаётся на сайте — колонку добавляем отдельно,
+    # чтобы её отсутствие не валило старт бота. Сбой откатываем отдельно.
+    try:
+        cur.execute('ALTER TABLE kenesh_orders ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE')
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        log.warning(f'kenesh_orders: колонка notified не добавлена ({e}) — проверка заказов отключена до появления таблицы')
     conn.close()
 
 
@@ -1355,9 +1361,11 @@ def send_evening_report(user_id):
 
 # === Уведомления о заказах КФХ Кенеш ===
 
+_kenesh_missing_logged = False
+
 def check_dairy_orders():
     """Проверяет новые заказы КФХ Кенеш в Supabase и шлёт уведомления в VK"""
-    global LAST_DAIRY_CHECK, DAIRY_ORDERS_PROCESSED
+    global LAST_DAIRY_CHECK, DAIRY_ORDERS_PROCESSED, _kenesh_missing_logged
     while True:
         conn = None
         try:
@@ -1415,7 +1423,14 @@ def check_dairy_orders():
                 DAIRY_ORDERS_PROCESSED += 1
                 log.info(f'✅ Уведомление о заказе #{order["id"]} отправлено')
         except Exception as e:
-            log.error(f'Dairy orders check error: {e}')
+            # Таблицы kenesh_orders может не быть, пока сайт не создан.
+            # Не спамим каждые 30 секунд — сообщаем один раз.
+            if 'kenesh_orders' in str(e):
+                if not _kenesh_missing_logged:
+                    log.info('🧀 Таблица kenesh_orders отсутствует — проверка заказов приостановлена')
+                    _kenesh_missing_logged = True
+            else:
+                log.error(f'Dairy orders check error: {e}')
         finally:
             if conn:
                 conn.close()
